@@ -69,7 +69,6 @@ class BTSpp(private val context: Context, private val webView: WebView) {
     /** GATT 连接立刻失败（典型是 status 133）时再试的次数；超时不重试 */
     private val BLE_CONNECT_ATTEMPTS = 2
     private val BLE_CONNECT_RETRY_DELAY_MS = 600L
-    private val UNPAIR_SETTLE_TIMEOUT_MS = 3_000L
     private val CLIENT_CHARACTERISTIC_CONFIG_UUID =
         UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
     private val STREAM_WRITE_HINT = 60 * 1024
@@ -430,35 +429,11 @@ class BTSpp(private val context: Context, private val webView: WebView) {
     }
 
     @SuppressLint("MissingPermission")
-    private suspend fun unpairDevice(device: BluetoothDevice): Boolean {
-        return withContext(Dispatchers.IO) {
-            try {
-                webViewLog("Kotlin: Attempting to unpair device ${device.address} via reflection.")
-                if (device.bondState == BluetoothDevice.BOND_NONE) {
-                    return@withContext true
-                }
-                val method = device.javaClass.getMethod("removeBond")
-                val result = method.invoke(device) as? Boolean ?: false
-                if (result) {
-                    webViewLog("Kotlin: removeBond() invoked successfully.")
-                    // removeBond 只是发起解绑，系统要过一会儿才真正清掉配对。紧接着就连的话，
-                    // 一部分 ROM 上 RFCOMM 会撞上正在拆的链路直接失败，或者再弹一次配对。
-                    val unbonded = withTimeoutOrNull(UNPAIR_SETTLE_TIMEOUT_MS) {
-                        while (device.bondState != BluetoothDevice.BOND_NONE) delay(100)
-                        true
-                    } == true
-                    if (!unbonded) {
-                        webViewLog("Kotlin: bond still present after removeBond(); connecting anyway.")
-                    }
-                } else {
-                    webViewLog("Kotlin: removeBond() invocation failed.")
-                }
-                result
-            } catch (e: Exception) {
-                webViewLog("Kotlin: Reflection failed for removeBond: ${e.message}")
-                false
-            }
-        }
+    private fun unpairDevice(device: BluetoothDevice): Boolean = try {
+        device.javaClass.getMethod("removeBond").invoke(device) == true
+    } catch (e: Exception) {
+        android.util.Log.w("BTSpp", "removeBond unavailable, keeping current bond", e)
+        false
     }
 
     suspend fun connect(
@@ -492,10 +467,21 @@ class BTSpp(private val context: Context, private val webView: WebView) {
                 return@withContext false to errMsg
             }
 
-            if (adapter.isDiscovering) adapter.cancelDiscovery()
+            // Android 12+ 查询/停止扫描需要 SCAN；通过已知 MAC 连接只需 CONNECT。
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || hasRuntimePermissions(forScan = true)) {
+                if (adapter.isDiscovering) adapter.cancelDiscovery()
+            }
 
-            if (remove_bond) {
-                unpairDevice(dev)
+            val ready = prepareSppBond(
+                sdk = Build.VERSION.SDK_INT,
+                removeBond = remove_bond,
+                state = { dev.bondState },
+                unpair = { unpairDevice(dev) },
+                pair = { dev.createBond() },
+            )
+            if (!ready) {
+                android.util.Log.w("BTSpp", "SPP pairing failed or timed out (state=${dev.bondState})")
+                return@withContext false to PAIRING_FAILED
             }
 
             var sock = trySdpUuid(dev)

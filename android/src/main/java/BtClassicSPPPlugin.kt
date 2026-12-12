@@ -18,7 +18,7 @@ import java.util.concurrent.ConcurrentHashMap
 @InvokeArg
 class ConnectArg {
     lateinit var addr: String
-    var remove_bond: Boolean = true
+    var remove_bond: Boolean = false
     var fallback_channels: IntArray = intArrayOf()
 }
 
@@ -207,6 +207,8 @@ class BtClassicSPPPlugin(private val activity: Activity) : Plugin(activity) {
             )
             if (isSuccessful) {
                 invoke.resolve(JSObject().put("ret", true))
+            } else if (err == PAIRING_FAILED) {
+                invoke.resolve(JSObject().put("ret", false).put("pairing_failed", true))
             } else {
                 invoke.reject("CONNECT_ERROR", err ?: "Unknown error")
             }

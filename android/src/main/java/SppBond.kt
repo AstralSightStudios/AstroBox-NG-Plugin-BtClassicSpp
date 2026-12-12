@@ -1,0 +1,51 @@
+package com.astralsight.astrobox.plugin.btclassic_spp
+
+import android.bluetooth.BluetoothDevice.BOND_BONDED
+import android.bluetooth.BluetoothDevice.BOND_BONDING
+import android.bluetooth.BluetoothDevice.BOND_NONE
+import android.os.Build.VERSION_CODES
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
+
+internal const val PAIRING_FAILED = "PairingFailed"
+
+/** Android 10–13 的部分蓝牙栈在未配对时直接开 RFCOMM 只会让手表弹窗。
+ * 先让手机发起一次系统配对，等用户确认后再开始 socket 超时计时。
+ * 系统已经在配对时只等待，不打断它，也不重复发起。
+ */
+internal suspend fun prepareSppBond(
+    sdk: Int,
+    removeBond: Boolean,
+    state: () -> Int,
+    unpair: () -> Boolean,
+    pair: () -> Boolean,
+    timeoutMs: Long = 30_000L,
+): Boolean {
+    var current = state()
+    if (current == BOND_BONDED && removeBond && unpair()) {
+        // removeBond 成功只表示请求已受理。拆链没结束前不能开始新连接。
+        withTimeoutOrNull(3_000L) {
+            while (state() == BOND_BONDED) delay(100)
+        } ?: return false
+        current = state()
+    }
+    if (current == BOND_BONDED) return true
+    var bonding = current == BOND_BONDING
+    if (!bonding) {
+        if (sdk !in VERSION_CODES.Q..VERSION_CODES.TIRAMISU) return true
+        // createBond 返回前其它进程也可能已经发起配对。
+        if (!pair() && state() == BOND_NONE) return false
+    }
+    return withTimeoutOrNull(timeoutMs) {
+        // 部分 ROM 在 createBond 返回后才异步切到 BOND_BONDING。
+        while (true) {
+            when (state()) {
+                BOND_BONDED -> break
+                BOND_BONDING -> bonding = true
+                BOND_NONE -> if (bonding) return@withTimeoutOrNull false
+            }
+            delay(100)
+        }
+        true
+    } ?: false
+}

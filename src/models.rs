@@ -18,6 +18,9 @@ pub struct ConnectArg {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ConnectResult {
     pub ret: bool,
+    #[cfg(target_os = "android")]
+    #[serde(default)]
+    pub pairing_failed: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
