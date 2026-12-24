@@ -11,6 +11,7 @@ import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -42,6 +43,7 @@ class BtClassicSPPPlugin(private val activity: Activity) : Plugin(activity) {
     // Every address-scoped command gets a separate BTSpp, including its
     // socket/GATT, streams, callbacks, reader and send mutex.
     private val sessions = ConcurrentHashMap<String, BTSpp>()
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun load(webView: WebView) {
         implementation = BTSpp(activity, webView)
@@ -340,12 +342,14 @@ class BtClassicSPPPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun send(invoke: Invoke) {
         val args = invoke.parseArgs(RustTypes.AddressSendPayload::class.java)
-        val data = Base64.decode(args.b64data, Base64.DEFAULT)
         val session = sessionFor(args.addr)
-        if (session.send(data)) {
-            invoke.resolve()
-        } else {
-            invoke.reject("SEND_ERROR", "Device ${args.addr} not connected or SPP send failed")
+        ioScope.launch {
+            val data = Base64.decode(args.b64data, Base64.DEFAULT)
+            if (session.send(data)) {
+                invoke.resolve()
+            } else {
+                invoke.reject("SEND_ERROR", "Device ${args.addr} not connected or SPP send failed")
+            }
         }
     }
 

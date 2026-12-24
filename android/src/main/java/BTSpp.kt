@@ -33,9 +33,6 @@ import android.webkit.WebView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.SendChannel
-import kotlinx.coroutines.channels.actor
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.IOException
@@ -43,11 +40,9 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.util.Locale
 import java.util.UUID
-import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-@OptIn(ObsoleteCoroutinesApi::class)
 class BTSpp(private val context: Context, private val webView: WebView) {
 
     private val SPP_PREFIX = "00001101"
@@ -71,7 +66,8 @@ class BTSpp(private val context: Context, private val webView: WebView) {
     private val BLE_CONNECT_RETRY_DELAY_MS = 600L
     private val CLIENT_CHARACTERISTIC_CONFIG_UUID =
         UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
-    private val STREAM_WRITE_HINT = 60 * 1024
+    private val STREAM_WRITE_HINT = 4 * 1024
+    private val SPP_READ_BUFFER_SIZE = 8 * 1024
     private val PERMISSION_REQUEST_CODE = 1001
     private val PERMISSION_REQUEST_COOLDOWN_MS = 1500L
     private val PRECISE_LOCATION_REQUIRED_MESSAGE =
@@ -96,10 +92,11 @@ class BTSpp(private val context: Context, private val webView: WebView) {
     private val bleDeviceCache = mutableMapOf<String, BluetoothDevice>()
     private var bleScanCallback: ScanCallback? = null
 
-    private var socket: BluetoothSocket? = null
-    private var inStream: InputStream? = null
-    private var outStream: OutputStream? = null
-    private var connectedDevice: BluetoothDevice? = null
+    @Volatile private var socket: BluetoothSocket? = null
+    @Volatile private var inStream: InputStream? = null
+    @Volatile private var outStream: OutputStream? = null
+    @Volatile private var connectedDevice: BluetoothDevice? = null
+    private val sppSendMutex = Mutex()
 
     private var bleGatt: BluetoothGatt? = null
     private var bleConnectedDevice: BluetoothDevice? = null
@@ -114,10 +111,6 @@ class BTSpp(private val context: Context, private val webView: WebView) {
     private var bleReadDeferred: CompletableDeferred<Boolean>? = null
     private val bleSendMutex = Mutex()
     @Volatile private var bleManualDisconnect: Boolean = false
-
-    private val sendScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var sendActor: SendChannel<ByteArray>? = null
-    private val pendingPool = ConcurrentLinkedQueue<ByteArray>()
 
     @Volatile private var readThread: Thread? = null
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -268,7 +261,7 @@ class BTSpp(private val context: Context, private val webView: WebView) {
         fun onDataReceived(data: ByteArray)
         fun onError(e: IOException)
     }
-    private var dataListener: DataListener? = null
+    @Volatile private var dataListener: DataListener? = null
     private var onConnectedCallback: (() -> Unit)? = null
 
     fun getScannedDevices(): List<BluetoothDevice> = scannedDevices.toList()
@@ -498,24 +491,6 @@ class BTSpp(private val context: Context, private val webView: WebView) {
             inStream = connectedSock.inputStream
             outStream = connectedSock.outputStream
             connectedDevice = dev
-
-            sendActor = sendScope.actor(capacity = Channel.UNLIMITED) {
-                for (payload in channel) {
-                    try {
-                        outStream?.write(payload)
-                        outStream?.flush()
-                    } catch (e: IOException) {
-                        val listener = dataListener
-                        uiHandler.post { listener?.onError(e) }
-                        break
-                    }
-                }
-            }
-
-            while (true) {
-                val pending = pendingPool.poll() ?: break
-                sendActor?.trySend(pending)
-            }
 
             onConnectedCallback?.let { cb ->
                 uiHandler.post { cb() }
@@ -981,21 +956,33 @@ class BTSpp(private val context: Context, private val webView: WebView) {
         }
     }
 
-    @OptIn(ExperimentalCoroutinesApi::class)
-    fun send(data: ByteArray): Boolean {
-        val actor = sendActor
-        val currentSocket = socket
-        if (actor == null || actor.isClosedForSend || currentSocket == null || !currentSocket.isConnected) {
-            return false
+    suspend fun send(data: ByteArray): Boolean = withContext(Dispatchers.IO) {
+        sppSendMutex.withLock {
+            val currentSocket = socket
+            val stream = outStream
+            if (currentSocket == null || !currentSocket.isConnected || stream == null) {
+                return@withLock false
+            }
+            try {
+                // Synchronous RFCOMM write propagates real socket/credit backpressure
+                // to Rust's SAR outbound loop so high-priority L1 ACKs never get buried
+                // behind an unbounded Kotlin channel backlog.
+                stream.write(data)
+                true
+            } catch (e: IOException) {
+                if (socket === currentSocket) {
+                    dataListener?.onError(e)
+                }
+                false
+            }
         }
-        return actor.trySend(data).isSuccess
     }
 
     fun startSubscription() {
         if (inStream == null || readThread != null) return
         val reader = Thread {
             val currentThread = Thread.currentThread()
-            val buf = ByteArray(1024)
+            val buf = ByteArray(SPP_READ_BUFFER_SIZE)
             var disconnectError: IOException? = null
             try {
                 while (readThread === currentThread && !currentThread.isInterrupted) {
@@ -1006,11 +993,10 @@ class BTSpp(private val context: Context, private val webView: WebView) {
                     }
                     val bytes = buf.copyOf(len)
                     if (readThread === currentThread) {
-                        uiHandler.post {
-                            if (readThread === currentThread) {
-                                dataListener?.onDataReceived(bytes)
-                            }
-                        }
+                        // Deliver directly from the dedicated reader thread (Tauri Channel.send
+                        // is thread-safe); posting through uiHandler stalls L1 ACKs behind
+                        // Android WebView rendering and UI animations.
+                        dataListener?.onDataReceived(bytes)
                     }
                 }
             } catch (e: IOException) {
@@ -1019,9 +1005,7 @@ class BTSpp(private val context: Context, private val webView: WebView) {
                 if (readThread === currentThread) {
                     val listener = dataListener
                     val err = disconnectError ?: IOException("Connection closed by peer")
-                    uiHandler.post {
-                        listener?.onError(err)
-                    }
+                    listener?.onError(err)
                     disconnect()
                 }
             }
@@ -1033,11 +1017,6 @@ class BTSpp(private val context: Context, private val webView: WebView) {
     @SuppressLint("MissingPermission")
     fun disconnect() {
         readThread?.interrupt(); readThread = null
-
-        sendActor?.close()
-        sendActor = null
-        sendScope.coroutineContext.cancelChildren()
-        pendingPool.clear()
 
         try { inStream?.close() } catch (_: Exception) {}
         try { outStream?.close() } catch (_: Exception) {}
