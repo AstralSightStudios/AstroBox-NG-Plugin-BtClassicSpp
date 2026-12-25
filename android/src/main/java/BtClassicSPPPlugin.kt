@@ -1,20 +1,20 @@
 package com.astralsight.astrobox.plugin.btclassic_spp
 
-import android.annotation.SuppressLint
 import android.app.Activity
-import android.os.Looper
 import android.util.Base64
 import android.webkit.WebView
+import androidx.appcompat.app.AppCompatActivity
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
-import app.tauri.plugin.*
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
+import app.tauri.plugin.Channel
+import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSArray
+import app.tauri.plugin.JSObject
+import app.tauri.plugin.Plugin
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
-import java.io.IOException
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 @InvokeArg
 class ConnectArg {
@@ -23,348 +23,439 @@ class ConnectArg {
     var fallback_channels: IntArray = intArrayOf()
 }
 
-@TauriPlugin
-class BtClassicSPPPlugin(private val activity: Activity) : Plugin(activity) {
-    private lateinit var implementation: BTSpp
-    private lateinit var webView: WebView
-
-    private enum class ScanKind {
-        SPP,
-        BLE,
-    }
-
-    private data class PendingScan(
-        val kind: ScanKind,
-        val invoke: Invoke,
+internal class SafeInvoke(
+    private val onResolveEmpty: () -> Unit,
+    private val onResolveObject: (JSObject) -> Unit,
+    private val onReject: (message: String, code: String) -> Unit,
+) {
+    constructor(invoke: Invoke) : this(
+        onResolveEmpty = { invoke.resolve() },
+        onResolveObject = { data -> invoke.resolve(data) },
+        onReject = { msg, code -> invoke.reject(msg, code) },
     )
 
-    @Volatile private var pendingScan: PendingScan? = null
+    private val settled = AtomicBoolean(false)
 
-    // Every address-scoped command gets a separate BTSpp, including its
-    // socket/GATT, streams, callbacks, reader and send mutex.
-    private val sessions = ConcurrentHashMap<String, BTSpp>()
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    fun resolve() {
+        if (settled.compareAndSet(false, true)) {
+            onResolveEmpty()
+        }
+    }
+
+    fun resolve(data: JSObject) {
+        if (settled.compareAndSet(false, true)) {
+            onResolveObject(data)
+        }
+    }
+
+    fun reject(message: String, code: String) {
+        if (settled.compareAndSet(false, true)) {
+            onReject(message, code)
+        }
+    }
+}
+
+internal object PayloadCodec {
+    fun decodeBase64(encoded: String): ByteArray {
+        return try {
+            Base64.decode(encoded, Base64.DEFAULT)
+        } catch (error: IllegalArgumentException) {
+            throw BluetoothException(
+                BluetoothErrorCode.INVALID_PAYLOAD,
+                "Invalid Base64 payload: ${error.message ?: "malformed input"}",
+                error,
+            )
+        }
+    }
+
+    fun encodeBase64(data: ByteArray): String = Base64.encodeToString(data, Base64.NO_WRAP)
+}
+
+@TauriPlugin
+class BtClassicSPPPlugin(private val activity: Activity) : Plugin(activity) {
+    private val logger: BluetoothLogger = AndroidBluetoothLogger
+    private val initLock = Any()
+    @Volatile
+    private var controller: BluetoothController? = null
 
     override fun load(webView: WebView) {
-        implementation = BTSpp(activity, webView)
-        this.webView = webView
+        ensureController()
     }
 
-    private fun normalizeAddress(address: String): String {
-        val raw = address.trim()
-        val hex = raw.filter { it.isDigit() || it.lowercaseChar() in 'a'..'f' }
-        if (hex.length >= 12) {
-            return hex.takeLast(12)
-                .chunked(2)
-                .joinToString(":") { it.uppercase(java.util.Locale.US) }
-        }
-        return raw.uppercase(java.util.Locale.US)
+    override fun onDestroy(activity: AppCompatActivity) {
+        teardown()
     }
 
-    private fun sessionFor(address: String): BTSpp {
-        val key = normalizeAddress(address)
-        return sessions.computeIfAbsent(key) {
-            BTSpp(activity, webView)
+    @Deprecated("use onDestroy(activity: AppCompatActivity) instead")
+    override fun onDestroy() {
+        teardown()
+    }
+
+    private fun ensureController(): BluetoothController {
+        controller?.let { return it }
+        return synchronized(initLock) {
+            controller ?: BluetoothController(
+                platform = AndroidBluetoothPlatform(activity, logger),
+                logger = logger,
+            ).also { controller = it }
         }
+    }
+
+    private fun teardown() {
+        val current = synchronized(initLock) {
+            val c = controller
+            controller = null
+            c
+        }
+        current?.destroy()
     }
 
     /** ------------ 蓝牙扫描 ------------ **/
-    private fun startScan(kind: ScanKind, invoke: Invoke) {
-        val started = when (kind) {
-            ScanKind.SPP -> implementation.startScan()
-            ScanKind.BLE -> implementation.startBleScan()
-        }
-        if (started) {
-            invoke.resolve()
-            return
-        }
-
-        val missing = implementation.missingRuntimePermissions(forScan = true)
-        if (missing.isEmpty()) {
-            invoke.reject("SCAN_START_ERROR", "Unable to start Bluetooth scan")
-            return
-        }
-        if (pendingScan != null) {
-            invoke.reject("PERMISSION_REQUEST_IN_PROGRESS", "Bluetooth permission request is already in progress")
-            return
-        }
-
-        pendingScan = PendingScan(kind, invoke)
-        val request = {
-            try {
-                PluginManager.requestPermissions(missing) { _ ->
-                    completePendingScan()
-                }
-            } catch (error: Exception) {
-                val pending = pendingScan
-                pendingScan = null
-                pending?.invoke?.reject(
-                    "PERMISSION_REQUEST_ERROR",
-                    error.message ?: "Unable to request Bluetooth permissions",
-                )
-            }
-        }
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            request()
-        } else {
-            activity.runOnUiThread { request() }
-        }
-    }
-
-    private fun completePendingScan() {
-        val pending = pendingScan ?: return
-        pendingScan = null
-
-        if (!implementation.hasRuntimePermissions(forScan = true)) {
-            pending.invoke.reject(
-                "BLUETOOTH_PERMISSION_DENIED",
-                "Bluetooth scan permission was not granted",
-            )
-            return
-        }
-
-        val started = when (pending.kind) {
-            ScanKind.SPP -> implementation.startScan()
-            ScanKind.BLE -> implementation.startBleScan()
-        }
-        if (started) {
-            pending.invoke.resolve()
-        } else {
-            pending.invoke.reject("SCAN_START_ERROR", "Unable to start Bluetooth scan")
-        }
-    }
-
-    private fun cancelPendingScan() {
-        val pending = pendingScan ?: return
-        pendingScan = null
-        pending.invoke.reject("SCAN_CANCELLED", "Bluetooth scan was cancelled")
-    }
-
-    @SuppressLint("MissingPermission")
     @Command
     fun startScan(invoke: Invoke) {
-        startScan(ScanKind.SPP, invoke)
+        runAsyncCommand(invoke, BluetoothErrorCode.SCAN_START_FAILED) { ctrl, safe ->
+            ctrl.startScan()
+            safe.resolve()
+        }
     }
 
     @Command
     fun stopScan(invoke: Invoke) {
-        cancelPendingScan()
-        implementation.stopScan()
-        invoke.resolve()
+        val safe = SafeInvoke(invoke)
+        runCatching {
+            controller?.stopScan()
+            safe.resolve()
+        }.onFailure { err ->
+            rejectWithError(safe, err, BluetoothErrorCode.SCAN_FAILED)
+        }
     }
 
-    @SuppressLint("MissingPermission")
     @Command
     fun getScannedDevices(invoke: Invoke) {
-        val ret = JSArray()
-        implementation.getScannedDevices().forEach { device ->
-            val obj = JSObject()
-            obj.put("name", device.name)
-            obj.put("address", device.address)
-            ret.put(obj)
+        val safe = SafeInvoke(invoke)
+        runCatching {
+            val devices = ensureController().getScannedDevices()
+            safe.resolve(JSObject().put("ret", devicesToJsArray(devices)))
+        }.onFailure { err ->
+            rejectWithError(safe, err, BluetoothErrorCode.SCAN_FAILED)
         }
-        invoke.resolve(JSObject().put("ret", ret))
     }
 
     /** ------------ BLE 扫描 ------------ **/
-    @SuppressLint("MissingPermission")
     @Command
     fun startBleScan(invoke: Invoke) {
-        startScan(ScanKind.BLE, invoke)
+        runAsyncCommand(invoke, BluetoothErrorCode.SCAN_START_FAILED) { ctrl, safe ->
+            ctrl.startBleScan()
+            safe.resolve()
+        }
     }
 
     @Command
     fun stopBleScan(invoke: Invoke) {
-        cancelPendingScan()
-        implementation.stopBleScan()
-        invoke.resolve()
+        val safe = SafeInvoke(invoke)
+        runCatching {
+            controller?.stopBleScan()
+            safe.resolve()
+        }.onFailure { err ->
+            rejectWithError(safe, err, BluetoothErrorCode.SCAN_FAILED)
+        }
     }
 
     @Command
     fun getBleScannedDevices(invoke: Invoke) {
-        val ret = JSArray()
-        implementation.getBleScannedDevices().forEach { device ->
-            val obj = JSObject()
-            obj.put("name", device.name)
-            obj.put("address", device.address)
-            ret.put(obj)
+        val safe = SafeInvoke(invoke)
+        runCatching {
+            val devices = ensureController().getBleScannedDevices()
+            safe.resolve(JSObject().put("ret", devicesToJsArray(devices)))
+        }.onFailure { err ->
+            rejectWithError(safe, err, BluetoothErrorCode.SCAN_FAILED)
         }
-        invoke.resolve(JSObject().put("ret", ret))
     }
 
     /** ------------ 连接 ------------ **/
-    @SuppressLint("MissingPermission")
     @Command
     fun connect(invoke: Invoke) {
-        val args = invoke.parseArgs(ConnectArg::class.java)
-        val session = sessionFor(args.addr)
-        webView.evaluateJavascript("console.log('Kotlin: Connecting to device ${args.addr}')", null)
-
-        CoroutineScope(Dispatchers.IO).launch {
-            val (isSuccessful, err) = session.connect(
-                activity,
-                args.addr,
-                args.remove_bond,
-                args.fallback_channels.toList(),
-            )
-            if (isSuccessful) {
-                invoke.resolve(JSObject().put("ret", true))
-            } else if (err == PAIRING_FAILED) {
-                invoke.resolve(JSObject().put("ret", false).put("pairing_failed", true))
-            } else {
-                invoke.reject("CONNECT_ERROR", err ?: "Unknown error")
+        val args = parseArgsOrReject(invoke, ConnectArg::class.java) ?: return
+        runAsyncCommand(invoke, BluetoothErrorCode.CONNECT_FAILED) { ctrl, safe ->
+            try {
+                ctrl.connectSpp(
+                    address = args.addr,
+                    removeBond = args.remove_bond,
+                    fallbackChannels = args.fallback_channels.toList(),
+                )
+                safe.resolve(JSObject().put("ret", true))
+            } catch (err: BluetoothException) {
+                if (err.errorCode == BluetoothErrorCode.PAIRING_FAILED) {
+                    safe.resolve(JSObject().put("ret", false).put("pairing_failed", true))
+                } else {
+                    throw err
+                }
             }
         }
     }
 
     @Command
     fun connectBle(invoke: Invoke) {
-        val args = invoke.parseArgs(ConnectArg::class.java)
-        val session = sessionFor(args.addr)
-        webView.evaluateJavascript("console.log('Kotlin: BLE connecting to device ${args.addr}')", null)
-
-        CoroutineScope(Dispatchers.IO).launch {
-            val (isSuccessful, err) = session.connectBle(args.addr)
-            if (isSuccessful) {
-                invoke.resolve(JSObject().put("ret", true))
-            } else {
-                invoke.reject("BLE_CONNECT_ERROR", err ?: "Unknown error")
-            }
+        val args = parseArgsOrReject(invoke, ConnectArg::class.java) ?: return
+        runAsyncCommand(invoke, BluetoothErrorCode.BLE_CONNECT_FAILED) { ctrl, safe ->
+            ctrl.connectBle(args.addr)
+            safe.resolve(JSObject().put("ret", true))
         }
     }
 
     @Command
     fun disconnect(invoke: Invoke) {
-        val args = invoke.parseArgs(RustTypes.AddressArg::class.java)
-        sessionFor(args.addr).disconnect()
-        invoke.resolve()
+        val args = parseArgsOrReject(invoke, RustTypes.AddressArg::class.java) ?: return
+        val ctrl = controller
+        if (ctrl == null || ctrl.isDestroyed) {
+            SafeInvoke(invoke).resolve()
+            return
+        }
+        runAsyncCommand(invoke, BluetoothErrorCode.DISCONNECTED) { activeCtrl, safe ->
+            activeCtrl.disconnect(args.addr)
+            safe.resolve()
+        }
     }
 
     @Command
     fun disconnectBle(invoke: Invoke) {
-        val args = invoke.parseArgs(RustTypes.AddressArg::class.java)
-        sessionFor(args.addr).disconnectBle()
-        invoke.resolve()
+        val args = parseArgsOrReject(invoke, RustTypes.AddressArg::class.java) ?: return
+        val ctrl = controller
+        if (ctrl == null || ctrl.isDestroyed) {
+            SafeInvoke(invoke).resolve()
+            return
+        }
+        runAsyncCommand(invoke, BluetoothErrorCode.DISCONNECTED) { activeCtrl, safe ->
+            activeCtrl.disconnectBle(args.addr)
+            safe.resolve()
+        }
     }
 
     /** ------------ 连接成功回调 ------------ **/
     @Command
     fun onConnected(invoke: Invoke) {
-        val args = invoke.parseArgs(RustTypes.AddressChannelArg::class.java)
-        sessionFor(args.addr).onConnected {
-            args.channel.send(JSObject().put("addr", args.addr))
+        val args = parseArgsOrReject(invoke, RustTypes.AddressChannelArg::class.java) ?: return
+        val safe = SafeInvoke(invoke)
+        runCatching {
+            val ctrl = ensureController()
+            val address = args.addr
+            val channel = args.channel
+            ctrl.onConnected(address) {
+                safeSendChannel(ctrl, channel, JSObject().put("addr", address))
+            }
+            safe.resolve()
+        }.onFailure { err ->
+            rejectWithError(safe, err, BluetoothErrorCode.CONNECT_FAILED)
         }
-        invoke.resolve()
     }
 
     /** ------------ 连接信息 ------------ **/
-    @SuppressLint("MissingPermission")
     @Command
     fun getConnectedDeviceInfo(invoke: Invoke) {
-        val args = invoke.parseArgs(RustTypes.AddressArg::class.java)
-        val session = sessionFor(args.addr)
-        val info = session.getConnectedDeviceInfo() ?: session.getBleConnectedDeviceInfo()
-        val ret = JSObject().put("addr", args.addr)
-        info?.let {
-            ret.put("name", it.name)
-            ret.put("address", it.address)
+        val args = parseArgsOrReject(invoke, RustTypes.AddressArg::class.java) ?: return
+        val safe = SafeInvoke(invoke)
+        runCatching {
+            val info = ensureController().getConnectedDeviceInfo(args.addr)
+            val ret = JSObject().put("addr", args.addr)
+            info?.let {
+                ret.put("name", it.name)
+                ret.put("address", it.address)
+            }
+            safe.resolve(ret)
+        }.onFailure { err ->
+            rejectWithError(safe, err, BluetoothErrorCode.DISCONNECTED)
         }
-        invoke.resolve(ret)
     }
 
     @Command
     fun getMaxSendLen(invoke: Invoke) {
-        val args = invoke.parseArgs(RustTypes.AddressArg::class.java)
-        val ret = JSObject()
-            .put("addr", args.addr)
-            .put("ret", sessionFor(args.addr).getMaxSendLen())
-        invoke.resolve(ret)
+        val args = parseArgsOrReject(invoke, RustTypes.AddressArg::class.java) ?: return
+        val safe = SafeInvoke(invoke)
+        runCatching {
+            val ret = JSObject()
+                .put("addr", args.addr)
+                .put("ret", ensureController().getMaxSendLen(args.addr))
+            safe.resolve(ret)
+        }.onFailure { err ->
+            rejectWithError(safe, err, BluetoothErrorCode.DISCONNECTED)
+        }
     }
 
     @Command
     fun getBleMaxSendLen(invoke: Invoke) {
-        val args = invoke.parseArgs(RustTypes.AddressArg::class.java)
-        val ret = JSObject()
-            .put("addr", args.addr)
-            .put("ret", sessionFor(args.addr).getBleMaxSendLen())
-        invoke.resolve(ret)
+        val args = parseArgsOrReject(invoke, RustTypes.AddressArg::class.java) ?: return
+        val safe = SafeInvoke(invoke)
+        runCatching {
+            val ret = JSObject()
+                .put("addr", args.addr)
+                .put("ret", ensureController().getBleMaxSendLen(args.addr))
+            safe.resolve(ret)
+        }.onFailure { err ->
+            rejectWithError(safe, err, BluetoothErrorCode.DISCONNECTED)
+        }
     }
 
     /** ------------ 数据监听 ------------ **/
     @Command
     fun setDataListener(invoke: Invoke) {
-        val args = invoke.parseArgs(RustTypes.AddressChannelArg::class.java)
-        val address = args.addr
-        sessionFor(address).setDataListener(object : BTSpp.DataListener {
-            override fun onDataReceived(data: ByteArray) {
-                args.channel.send(
-                    JSObject()
-                        .put("addr", address)
-                        .put("ret", Base64.encodeToString(data, Base64.NO_WRAP))
-                )
-            }
+        val args = parseArgsOrReject(invoke, RustTypes.AddressChannelArg::class.java) ?: return
+        val safe = SafeInvoke(invoke)
+        runCatching {
+            val ctrl = ensureController()
+            val address = args.addr
+            val channel = args.channel
+            ctrl.setDataListener(
+                address,
+                object : DataListener {
+                    override fun onDataReceived(data: ByteArray) {
+                        safeSendChannel(
+                            ctrl,
+                            channel,
+                            JSObject()
+                                .put("addr", address)
+                                .put("ret", PayloadCodec.encodeBase64(data)),
+                        )
+                    }
 
-            override fun onError(e: IOException) {
-                args.channel.send(
-                    JSObject()
-                        .put("addr", address)
-                        .put("ret", "")
-                        .put("err", e.toString())
-                )
-            }
-        })
-        invoke.resolve()
+                    override fun onError(error: Throwable) {
+                        safeSendChannel(
+                            ctrl,
+                            channel,
+                            JSObject()
+                                .put("addr", address)
+                                .put("ret", "")
+                                .put("err", error.toString()),
+                        )
+                    }
+                },
+            )
+            safe.resolve()
+        }.onFailure { err ->
+            rejectWithError(safe, err, BluetoothErrorCode.DISCONNECTED)
+        }
     }
 
     /** ------------ 开启订阅读取 ------------ **/
     @Command
     fun startSubscription(invoke: Invoke) {
-        val args = invoke.parseArgs(RustTypes.AddressArg::class.java)
-        sessionFor(args.addr).startSubscription()
-        invoke.resolve()
+        val args = parseArgsOrReject(invoke, RustTypes.AddressArg::class.java) ?: return
+        val safe = SafeInvoke(invoke)
+        runCatching {
+            ensureController().startSubscription(args.addr)
+            safe.resolve()
+        }.onFailure { err ->
+            rejectWithError(safe, err, BluetoothErrorCode.DISCONNECTED)
+        }
     }
 
     @Command
     fun startBleSubscription(invoke: Invoke) {
-        val args = invoke.parseArgs(RustTypes.AddressArg::class.java)
-        val session = sessionFor(args.addr)
-        CoroutineScope(Dispatchers.IO).launch {
-            val (isSuccessful, err) = session.startBleSubscription()
-            if (isSuccessful) {
-                invoke.resolve()
-            } else {
-                invoke.reject("BLE_SUBSCRIBE_ERROR", err ?: "Unknown error")
-            }
+        val args = parseArgsOrReject(invoke, RustTypes.AddressArg::class.java) ?: return
+        runAsyncCommand(invoke, BluetoothErrorCode.BLE_SUBSCRIBE_FAILED) { ctrl, safe ->
+            ctrl.startBleSubscription(args.addr)
+            safe.resolve()
         }
     }
 
     /** ------------ 发送 ------------ **/
     @Command
     fun send(invoke: Invoke) {
-        val args = invoke.parseArgs(RustTypes.AddressSendPayload::class.java)
-        val session = sessionFor(args.addr)
-        ioScope.launch {
-            val data = Base64.decode(args.b64data, Base64.DEFAULT)
-            if (session.send(data)) {
-                invoke.resolve()
-            } else {
-                invoke.reject("SEND_ERROR", "Device ${args.addr} not connected or SPP send failed")
-            }
+        val args = parseArgsOrReject(invoke, RustTypes.AddressSendPayload::class.java) ?: return
+        runAsyncCommand(invoke, BluetoothErrorCode.WRITE_FAILED) { ctrl, safe ->
+            val data = PayloadCodec.decodeBase64(args.b64data)
+            ctrl.sendSpp(args.addr, data)
+            safe.resolve()
         }
     }
 
     @Command
     fun sendBle(invoke: Invoke) {
-        val args = invoke.parseArgs(RustTypes.AddressSendPayload::class.java)
-        val data = Base64.decode(args.b64data, Base64.DEFAULT)
-        val session = sessionFor(args.addr)
-        CoroutineScope(Dispatchers.IO).launch {
-            val (isSuccessful, err) = session.sendBle(data)
-            if (isSuccessful) {
-                invoke.resolve()
-            } else {
-                invoke.reject("BLE_SEND_ERROR", err ?: "Unknown error")
+        val args = parseArgsOrReject(invoke, RustTypes.AddressSendPayload::class.java) ?: return
+        runAsyncCommand(invoke, BluetoothErrorCode.BLE_WRITE_FAILED) { ctrl, safe ->
+            val data = PayloadCodec.decodeBase64(args.b64data)
+            ctrl.sendBle(args.addr, data)
+            safe.resolve()
+        }
+    }
+
+    private fun <T> parseArgsOrReject(invoke: Invoke, cls: Class<T>): T? {
+        return try {
+            invoke.parseArgs(cls)
+        } catch (error: Throwable) {
+            SafeInvoke(invoke).reject(
+                error.message ?: "Invalid command arguments",
+                BluetoothErrorCode.INVALID_PAYLOAD.code,
+            )
+            null
+        }
+    }
+
+    private fun runAsyncCommand(
+        invoke: Invoke,
+        fallbackCode: BluetoothErrorCode,
+        block: suspend (BluetoothController, SafeInvoke) -> Unit,
+    ) {
+        val safe = SafeInvoke(invoke)
+        val ctrl = try {
+            ensureController()
+        } catch (error: Throwable) {
+            rejectWithError(safe, error, fallbackCode)
+            return
+        }
+        if (ctrl.isDestroyed) {
+            safe.reject("Bluetooth plugin has been destroyed", BluetoothErrorCode.PLUGIN_DESTROYED.code)
+            return
+        }
+        ctrl.scope.launch {
+            try {
+                block(ctrl, safe)
+            } catch (ce: CancellationException) {
+                safe.reject(
+                    ce.message ?: "Bluetooth operation was cancelled",
+                    BluetoothErrorCode.OPERATION_CANCELLED.code,
+                )
+            } catch (error: Throwable) {
+                rejectWithError(safe, error, fallbackCode)
             }
         }
+    }
+
+    private fun rejectWithError(
+        safe: SafeInvoke,
+        error: Throwable,
+        fallbackCode: BluetoothErrorCode,
+    ) {
+        val code = (error as? BluetoothException)?.errorCode?.code ?: fallbackCode.code
+        val message = error.message ?: error.toString()
+        logger.w(TAG, "Command failed [$code]: $message")
+        safe.reject(message, code)
+    }
+
+    private fun safeSendChannel(
+        ctrl: BluetoothController,
+        channel: Channel,
+        payload: JSObject,
+    ) {
+        if (ctrl.isDestroyed) return
+        runCatching {
+            channel.send(payload)
+        }.onFailure { err ->
+            logger.w(TAG, "Failed to deliver message to Tauri channel ${channel.id}", err)
+        }
+    }
+
+    private fun devicesToJsArray(devices: List<BluetoothDeviceInfo>): JSArray {
+        val array = JSArray()
+        for (device in devices) {
+            val obj = JSObject()
+            obj.put("name", device.name)
+            obj.put("address", device.address)
+            array.put(obj)
+        }
+        return array
+    }
+
+    companion object {
+        private const val TAG = "BtClassicSPPPlugin"
     }
 }

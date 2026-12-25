@@ -4,7 +4,9 @@ import android.bluetooth.BluetoothDevice.BOND_BONDED
 import android.bluetooth.BluetoothDevice.BOND_BONDING
 import android.bluetooth.BluetoothDevice.BOND_NONE
 import kotlinx.coroutines.runBlocking
-import org.junit.Assert.*
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SppBondTest {
@@ -13,11 +15,18 @@ class SppBondTest {
     }
 
     @Test fun phoneInitiatesOnlyOnAffectedVersions() = runBlocking {
-        for (sdk in 28..34) {
+        for (sdk in 28..36) {
             var paired = false
-            assertTrue(prepareSppBond(sdk, false, { if (paired) BOND_BONDED else BOND_NONE },
-                { error("unpair") }, { paired = true; true }))
-            assertEquals(sdk in 29..33, paired)
+            assertTrue(
+                prepareSppBond(
+                    sdk,
+                    false,
+                    { if (paired) BOND_BONDED else BOND_NONE },
+                    { error("unpair") },
+                    { paired = true; true },
+                ),
+            )
+            assertEquals("Unexpected proactive pairing behavior for SDK $sdk", sdk in 29..33, paired)
         }
     }
 
@@ -37,14 +46,62 @@ class SppBondTest {
     @Test fun waitsForExplicitRemovalBeforePairing() = runBlocking {
         var state = BOND_BONDED
         val calls = mutableListOf<String>()
-        assertTrue(prepareSppBond(30, true, { state },
-            { calls.add("unpair"); state = BOND_NONE; true },
-            { calls.add("pair"); state = BOND_BONDED; true }))
+        assertTrue(
+            prepareSppBond(
+                30,
+                true,
+                { state },
+                { calls.add("unpair"); state = BOND_NONE; true },
+                { calls.add("pair"); state = BOND_BONDED; true },
+            ),
+        )
         assertEquals(listOf("unpair", "pair"), calls)
     }
 
     @Test fun rejectedAndStuckRequestsStopBeforeRfcomm() = runBlocking {
         assertFalse(prepareSppBond(32, false, { BOND_NONE }, { error("unpair") }, { false }))
         assertFalse(prepareSppBond(32, false, { BOND_BONDING }, { error("unpair") }, { error("pair") }, 10))
+    }
+
+    @Test fun android14PlusRegressionHandlesRemoveBondAndPendingPairing() = runBlocking {
+        for (sdk in listOf(34, 35, 36)) {
+            // Unpair succeeds -> proceeds straight to RFCOMM without proactive createBond
+            var state = BOND_BONDED
+            var unpairCalls = 0
+            assertTrue(
+                prepareSppBond(
+                    sdk = sdk,
+                    removeBond = true,
+                    state = { state },
+                    unpair = { unpairCalls++; state = BOND_NONE; true },
+                    pair = { error("Android $sdk should not proactively call createBond") },
+                ),
+            )
+            assertEquals(1, unpairCalls)
+
+            // Ongoing system pairing on Android 14+ is still awaited cleanly
+            val pendingStates = listOf(BOND_BONDING, BOND_BONDED).iterator()
+            assertTrue(
+                prepareSppBond(
+                    sdk = sdk,
+                    removeBond = false,
+                    state = { pendingStates.next() },
+                    unpair = { error("unpair") },
+                    pair = { error("pair") },
+                ),
+            )
+
+            // Ongoing system pairing rejection still returns false on Android 14+
+            val rejectedStates = listOf(BOND_BONDING, BOND_NONE).iterator()
+            assertFalse(
+                prepareSppBond(
+                    sdk = sdk,
+                    removeBond = false,
+                    state = { rejectedStates.next() },
+                    unpair = { error("unpair") },
+                    pair = { error("pair") },
+                ),
+            )
+        }
     }
 }
