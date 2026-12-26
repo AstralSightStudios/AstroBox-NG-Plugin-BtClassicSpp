@@ -17,10 +17,12 @@ pub use error::{Error, Result};
 
 #[cfg(desktop)]
 pub use desktop::BtclassicSpp;
+#[cfg(windows)]
+pub use desktop::imp::core::{open_watch_service, paired_bluetooth_devices, paired_watch};
 #[cfg(mobile)]
 pub use mobile::BtclassicSpp;
 
-/// Extensions to [`tauri::App`], [`tauri::AppHandle`] and [`tauri::Window`] to access the btclassic-spp APIs.
+/// [`tauri::App`]、[`tauri::AppHandle`] 和 [`tauri::Window`] 共享同一蓝牙插件实例。
 pub trait BtclassicSppExt<R: Runtime> {
     fn btclassic_spp(&self) -> &BtclassicSpp<R>;
 }
@@ -31,11 +33,8 @@ impl<R: Runtime, T: Manager<R>> crate::BtclassicSppExt<R> for T {
     }
 }
 
-/// Initializes the plugin.
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new("btclassic-spp")
-        // 不需要任何JS绑定
-        //.invoke_handler()
         .setup(|app, api| {
             #[cfg(mobile)]
             let btclassic_spp = mobile::init(app, api)?;
