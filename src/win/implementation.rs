@@ -41,8 +41,6 @@ const RFCOMM_PORT_ANY: u32 = 0;
 
 const SPP_SERVICE_CLASS_UUID: GUID = GUID::from_u128(0x00001101_0000_1000_8000_00805F9B34FB);
 const SPP_UUID_CONNECT_RETRY_COUNT: usize = 3;
-// RFCOMM 是信用流控:链路半死时阻塞 send 会永远不返回,上层进度就卡死。
-// 有超时后 send 会以 WSAETIMEDOUT 失败,上层能感知并重连。
 const SPP_SEND_TIMEOUT_MS: u32 = 20_000;
 
 #[derive(Debug, thiserror::Error)]
@@ -177,8 +175,7 @@ struct GlobalState {
     scan_error: Option<String>,
     scan_stop_event: Option<Arc<OwnedHandle>>,
     scan_thread_handle: Option<thread::JoinHandle<()>>,
-    // 每次 start/stop 扫描递增;旧扫描线程退出晚(inquiry 不可中断),
-    // 用它识别并丢弃过期线程对状态的写入
+    // 只有与当前扫描编号一致的线程可写入设备列表和扫描结果。
     scan_generation: u64,
     connections: HashMap<String, PerDeviceConnection>,
     next_connection_id: u64,
@@ -269,8 +266,7 @@ pub mod core {
         }
     }
 
-    // BluetoothFindFirstDevice 的 inquiry 是不可中断的阻塞调用(数秒起),
-    // 在调用方线程 join 会把同步 tauri command 所在的主线程卡住,后台收尸
+    // Windows 的设备查询无法中途取消，已停止的扫描线程可能仍在等待查询返回。
     fn reap_scan_thread(handle: thread::JoinHandle<()>) {
         thread::spawn(move || {
             handle
@@ -299,8 +295,7 @@ pub mod core {
     fn notify_data_listener(addr: &str, connection_id: u64, result: Result<Vec<u8>, String>) {
         let callback = match BT_STATE.lock() {
             Ok(state) => state.connections.get(addr).and_then(|connection| {
-                // A stale read thread must not deliver data to a replacement
-                // connection using the same address.
+                // 同一地址重连后，旧连接的消息失效。
                 connection
                     .connection_handles
                     .as_ref()
@@ -407,7 +402,6 @@ pub mod core {
             }
         }
         if let Some(handle) = scan_thread_handle_opt {
-            // 扫描线程不碰 winsock,后台收尸不影响下面的 WSACleanup
             reap_scan_thread(handle);
         }
         finish_disconnects(disconnected);
@@ -420,8 +414,7 @@ pub mod core {
     pub fn start_scan_impl() -> Result<()> {
         init_winsock_if_needed()?;
         stop_scan_impl()?;
-        // WSAStartup succeeding does not imply that a Bluetooth radio exists.
-        // Fail before spawning a scan thread when Windows has no usable adapter.
+        // 扫描前须确认 Windows 能访问至少一个蓝牙适配器。
         let params = BLUETOOTH_FIND_RADIO_PARAMS {
             dwSize: std::mem::size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32,
         };
@@ -436,6 +429,7 @@ pub mod core {
             corelib::bail_site!("BluetoothFindFirstRadio returned an invalid radio handle");
         }
 
+        // 每轮连续扫描独占停止信号和结果集。
         let state_clone_for_thread = Arc::clone(&BT_STATE);
         let mut state_guard = BT_STATE
             .lock()
@@ -461,6 +455,7 @@ pub mod core {
             const INQUIRY_CYCLE_PAUSE_MS: u32 = 3000;
             let mut scan_error = None;
 
+            // 停止信号在每轮查询前以及轮次间的等待期生效。
             'outer_scan_loop: loop {
                 let initial_wait_result = unsafe { WaitForSingleObject(stop_event_handle, 0) };
                 if initial_wait_result == WAIT_OBJECT_0 {
@@ -468,6 +463,7 @@ pub mod core {
                     break 'outer_scan_loop;
                 }
 
+                // 同时收集系统已知设备和本轮新发现的设备。
                 let params = BLUETOOTH_DEVICE_SEARCH_PARAMS {
                     dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32,
                     fReturnAuthenticated: TRUE,
@@ -504,7 +500,7 @@ pub mod core {
                         break 'outer_scan_loop;
                     }
                     Err(e) if e.code() == ERROR_NO_MORE_ITEMS.to_hresult() => {
-                        // An empty inquiry is normal; an unavailable radio is not.
+                        // 本轮未发现设备时仍保留连续扫描。
                         debug!("Continuous scan: No devices found in this inquiry cycle.");
                         let pause_wait = unsafe {
                             WaitForSingleObject(stop_event_handle, INQUIRY_CYCLE_PAUSE_MS)
@@ -521,6 +517,7 @@ pub mod core {
                         break 'outer_scan_loop;
                     }
                 };
+                // 首个设备随查询句柄返回，后续结果由同一句柄逐个枚举。
                 let find_handle = DeviceFindHandle(find_handle);
 
                 remember_scanned_device(
@@ -576,6 +573,7 @@ pub mod core {
                 }
             }
 
+            // 扫描任务重启后，旧线程无权改写新一轮的结束状态。
             info!("Continuous Bluetooth device scan thread finished.");
             if let Ok(mut state_w) = state_clone_for_thread.lock() {
                 if state_w.scan_generation == scan_generation {
@@ -593,7 +591,7 @@ pub mod core {
         stop_scan_inner(false)
     }
 
-    // 连接前用:inquiry 会严重挤占 RFCOMM 链路,必须等扫描线程真正退出再连
+    // 建立 RFCOMM 连接前须等待当前蓝牙查询结束。
     fn stop_scan_and_wait() -> Result<()> {
         stop_scan_inner(true)
     }
@@ -645,11 +643,101 @@ pub mod core {
         Ok(state.scanned_devices.clone())
     }
 
+    /// 返回 Windows 配对记录中的经典蓝牙地址和设备名称。
+    pub fn paired_bluetooth_devices() -> Vec<(String, String)> {
+        let params = BLUETOOTH_DEVICE_SEARCH_PARAMS {
+            dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32,
+            fReturnAuthenticated: TRUE,
+            fReturnConnected: TRUE,
+            ..Default::default()
+        };
+        let mut device = BLUETOOTH_DEVICE_INFO {
+            dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+            ..Default::default()
+        };
+        let Ok(search) = (unsafe { BluetoothFindFirstDevice(&params, &mut device) }) else {
+            return Vec::new();
+        };
+        let search = DeviceFindHandle(search);
+        let mut found = Vec::new();
+        loop {
+            if device.fAuthenticated == TRUE {
+                let address = bth_addr_to_string(unsafe { device.Address.Anonymous.ullLong });
+                let name = string_from_utf16_char_array(&device.szName);
+                found.push((address, name));
+            }
+            if unsafe { BluetoothFindNextDevice(search.raw(), &mut device) }.is_err() {
+                break;
+            }
+        }
+        found
+    }
+
+    /// 手表的配对记录归属于建立绑定的本机蓝牙适配器。
+    pub fn paired_watch(address: &str) -> Result<(String, String)> {
+        use windows::Win32::Devices::Bluetooth::{
+            BLUETOOTH_RADIO_INFO, BluetoothFindNextRadio, BluetoothGetRadioInfo,
+        };
+        let remote = string_to_bth_addr(address)?;
+        let params = BLUETOOTH_FIND_RADIO_PARAMS {
+            dwSize: std::mem::size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32,
+        };
+        let mut handle = HANDLE::default();
+        let search = unsafe { BluetoothFindFirstRadio(&params, &mut handle) }
+            .context("无法访问 Windows 蓝牙适配器")?;
+        let result = loop {
+            let radio = OwnedHandle::new(handle);
+            let mut local = BLUETOOTH_RADIO_INFO {
+                dwSize: std::mem::size_of::<BLUETOOTH_RADIO_INFO>() as u32,
+                ..Default::default()
+            };
+            let mut info = BLUETOOTH_DEVICE_INFO {
+                dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+                ..Default::default()
+            };
+            info.Address.Anonymous.ullLong = remote;
+            if unsafe { BluetoothGetDeviceInfo(Some(radio.raw()), &mut info) } == ERROR_SUCCESS.0
+                && info.fAuthenticated == TRUE
+                && unsafe { BluetoothGetRadioInfo(radio.raw(), &mut local) } == ERROR_SUCCESS.0
+            {
+                break Ok((
+                    bth_addr_to_string(unsafe { local.address.Anonymous.ullLong }),
+                    string_from_utf16_char_array(&info.szName),
+                ));
+            }
+            if unsafe { BluetoothFindNextRadio(search, &mut handle) }.is_err() {
+                break Err(anyhow::anyhow!("未找到手表配对记录。在 Windows 蓝牙设置中配对手表后重试。"));
+            }
+        };
+        unsafe { BluetoothFindRadioClose(search) }.context("无法结束蓝牙适配器搜索")?;
+        result
+    }
+
+    /// OPPO Watch S 通过指定的 RFCOMM 服务标识打开加密通道。
+    pub fn open_watch_service(address: &str, uuid: [u8; 16]) -> Result<std::net::TcpStream> {
+        use std::os::windows::io::FromRawSocket;
+        let service = u128::from_be_bytes(uuid);
+        anyhow::ensure!(
+            matches!(service,
+                0x0000aaff_0000_1000_8000_00805f9b34fb |
+                0xa49ebb15_cb06_495c_9f4f_bb80a90cdf00 |
+                0xa49eaa15_cb06_495c_9f4f_bb80a90cdf00),
+            "不支持此手表服务"
+        );
+        init_winsock_if_needed()?;
+        stop_scan_and_wait()?;
+        paired_watch(address)?;
+        let socket = attempt_connect(string_to_bth_addr(address)?, Some(GUID::from_u128(service)), None)?;
+        // 连接成功后，流独占套接字并负责关闭句柄。
+        Ok(unsafe { std::net::TcpStream::from_raw_socket(socket.0 as _) })
+    }
+
     fn attempt_connect(
         device_addr: u64,
         service_guid: Option<GUID>,
         port_channel: Option<u32>,
     ) -> Result<SOCKET> {
+        // 指定服务标识时，Windows 根据服务记录解析 RFCOMM 通道号。
         let mut sockaddr = SOCKADDR_BTH {
             addressFamily: AF_BTH,
             btAddr: device_addr,
@@ -675,6 +763,20 @@ pub mod core {
             });
         }
 
+        // 手表专用服务要求在发起连接前启用链路加密。
+        if service_guid.is_some_and(|id| id != SPP_SERVICE_CLASS_UUID) {
+            use windows::Win32::Devices::Bluetooth::{SOL_RFCOMM, SO_BTH_ENCRYPT};
+            let enabled = 1u32.to_ne_bytes();
+            let result = unsafe {
+                setsockopt(sock, SOL_RFCOMM as i32, SO_BTH_ENCRYPT as i32, Some(&enabled))
+            };
+            if result != 0 {
+                let code = unsafe { WSAGetLastError().0 };
+                unsafe { closesocket(sock) };
+                anyhow::bail!("无法启用手表蓝牙连接加密（错误码 {code}）");
+            }
+        }
+
         let log_service_class_id = sockaddr.serviceClassId;
         let log_port = sockaddr.port;
         info!(
@@ -684,6 +786,7 @@ pub mod core {
             log_port
         );
 
+        // 连接失败时保留原始错误码，配对流程据此识别认证请求。
         let connect_result = unsafe {
             connect(
                 sock,
@@ -712,6 +815,7 @@ pub mod core {
             success_port
         );
 
+        // 发送超时涵盖等待对端补充 RFCOMM 发送额度的时间。
         let timeout_bytes = SPP_SEND_TIMEOUT_MS.to_ne_bytes();
         let setopt_result =
             unsafe { setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, Some(&timeout_bytes)) };
@@ -720,12 +824,6 @@ pub mod core {
                 WSAGetLastError().0
             });
         }
-        /*
-        // 不启用非阻塞模式，因为会造成一些难以处理的问题
-        let mut nonblocking: u32 = 1;
-        unsafe {
-            ioctlsocket(sock, FIONBIO as _, &mut nonblocking);
-        }*/
         Ok(sock)
     }
 
@@ -795,8 +893,7 @@ pub mod core {
         Err(failure)
     }
 
-    // 自动确认配对请求,替代系统配对向导。向导有概率卡死,
-    // 卡住的认证事务超时后会拖垮整条 ACL 链路,严重时只能重启修复。
+    // 配对回调仅在目标设备的认证请求期间有效。
     unsafe extern "system" fn auto_accept_auth_callback(
         _pvparam: *const std::ffi::c_void,
         pauthcallbackparams: *const BLUETOOTH_AUTHENTICATION_CALLBACK_PARAMS,
@@ -958,6 +1055,7 @@ pub mod core {
     }
 
     pub fn connect_impl(addr_str: &str, fallback_channels: &[u8]) -> Result<bool> {
+        // 同一蓝牙地址的连接请求共用已建立的 SPP 通道。
         let (target_bth_addr, addr_key) = normalize_addr(addr_str)?;
         init_winsock_if_needed()?;
         stop_scan_and_wait()?;
@@ -994,8 +1092,7 @@ pub mod core {
             );
         }
 
-        // 直连优先,不做预配对:小米穿戴的 SPP 通道不要求经典蓝牙鉴权(鉴权在厂商协议层),
-        // 抢先 BluetoothAuthenticateDeviceEx 只会拉起系统配对向导并留下配不完的认证事务。
+        // 只有 SPP 连接返回认证错误时才启动系统配对。
         let mut connect_outcome =
             try_connect_sequence(target_bth_addr, &addr_key, &fallback_channels);
 
@@ -1006,7 +1103,7 @@ pub mod core {
                     addr_key
                 );
                 if device_info_struct.fAuthenticated == TRUE {
-                    // 已有绑定却被拒 => 绑定已失效(常见于手表侧清了配对),移除后重配
+                    // 已配对设备拒绝认证时，重新配对会替换原绑定记录。
                     let remove_result =
                         unsafe { BluetoothRemoveDevice(&device_info_struct.Address) };
                     info!(
@@ -1038,6 +1135,7 @@ pub mod core {
             address: addr_key.clone(),
         };
 
+        // 每次建立连接都分配新编号，零值保留。
         let (connected_callback, displaced_connection) = match BT_STATE.lock() {
             Ok(mut state) => {
                 let connection_id = state.next_connection_id;
@@ -1050,8 +1148,7 @@ pub mod core {
                         .connections
                         .entry(addr_key.clone())
                         .or_insert_with(PerDeviceConnection::new);
-                    // Reconnect teardown is internal to connect: preserve callbacks
-                    // registered for this address before removing the old socket.
+                    // 重连时沿用该地址已注册的连接和数据回调。
                     let registered_on_connected = connection.on_connected_callback.clone();
                     let registered_data_listener = connection.data_listener_callback.clone();
                     let displaced_connection = disconnect_internal(connection);
@@ -1080,6 +1177,7 @@ pub mod core {
             }
         };
 
+        // 旧连接的清理与新连接的通知均在释放全局锁后执行。
         finish_disconnect(displaced_connection);
         if let Some(callback) = connected_callback {
             callback();
@@ -1142,6 +1240,7 @@ pub mod core {
 
     pub fn start_subscription_impl(addr: &str) -> Result<()> {
         let (_, addr_key) = normalize_addr(addr)?;
+        // 订阅归属于当前连接编号，每条连接只保留一个读取线程。
         let (sock_copy, stop_flag, connection_id) = {
             let state_guard = BT_STATE.lock().map_err(|_| {
                 corelib::anyhow_site!(
@@ -1184,6 +1283,7 @@ pub mod core {
                     break;
                 }
 
+                // 本地主动关闭套接字时，零字节返回不触发远端断开通知。
                 let bytes_received = unsafe { recv(sock_copy, &mut buffer, SEND_RECV_FLAGS(0)) };
 
                 if bytes_received > 0 {
@@ -1213,6 +1313,7 @@ pub mod core {
                         );
                         break;
                     }
+                    // 暂无可读数据时保持订阅，其他接收错误结束当前连接。
                     if error_code.0 == WSAEWOULDBLOCK.0 {
                         thread::sleep(Duration::from_millis(10));
                         continue;
@@ -1235,6 +1336,7 @@ pub mod core {
                 connection_id, sock_copy
             );
 
+            // 套接字句柄可能被复用，清理时连接编号也必须匹配。
             let disconnected = match state_clone_for_thread.lock() {
                 Ok(mut st_lock) => {
                     let owns_current_connection = st_lock
@@ -1258,6 +1360,7 @@ pub mod core {
             finish_disconnect(disconnected);
         });
 
+        // 线程启动期间设备可能已经重连，只有原连接能接收此订阅。
         let mut read_thread_handle = Some(read_thread_handle);
         let mut state_guard = BT_STATE.lock().map_err(|_| {
             corelib::anyhow_site!("Failed to lock BT_STATE for start_subscription (update handle)")
@@ -1302,6 +1405,7 @@ pub mod core {
 
     pub fn send_impl(addr: &str, data: &[u8]) -> Result<()> {
         let (_, addr_key) = normalize_addr(addr)?;
+        // 发送请求绑定到发起时的连接，重连后旧请求失效。
         let (socket, stop_flag, socket_close_lock) = {
             let state = BT_STATE
                 .lock()
@@ -1333,6 +1437,7 @@ pub mod core {
             corelib::bail_site!("Connection is closing. Cannot send data.");
         }
 
+        // 同一数据包分多次写入时，发送锁覆盖整个写入过程。
         let mut total_sent = 0;
         while total_sent < data.len() {
             let sent = unsafe { send(socket, &data[total_sent..], SEND_RECV_FLAGS(0)) };
@@ -1340,8 +1445,7 @@ pub mod core {
                 total_sent += sent as usize;
             } else {
                 let err_code = unsafe { WSAGetLastError().0 };
-                // 发送失败(含 SO_SNDTIMEO 超时)后套接字状态不可靠;
-                // shutdown 让读线程从 recv 返回并执行完整断开清理,上层立即感知
+                // 发送失败后由读取线程统一处理断开和资源释放。
                 unsafe {
                     let _ = shutdown(socket, SD_BOTH);
                 }
@@ -1364,8 +1468,7 @@ pub mod core {
                 .lock()
                 .map_err(|_| corelib::anyhow_site!("Failed to lock BT_STATE for disconnect"))?;
             let disconnected = disconnect_connection(&mut state, &addr_key);
-            // Targeted disconnect also drops callbacks registered for this address,
-            // so a failed connection cannot inherit them on a later reconnect.
+            // 主动断开时同时注销该地址的回调。
             state.connections.remove(&addr_key);
             disconnected
         };
