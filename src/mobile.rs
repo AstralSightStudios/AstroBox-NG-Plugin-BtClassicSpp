@@ -107,13 +107,19 @@ impl<R: Runtime> BtclassicSpp<R> {
         let res: anyhow::Result<ConnectResult> =
             self.0.run_mobile_plugin("connect", arg).map_err(Into::into);
         match &res {
-            Ok(r) => log::info!(
-                "[btclassic-spp::mobile] SPP connect done addr={} ok={} pairing_failed={:?} elapsed={}ms",
-                addr,
-                r.ret,
-                r.pairing_failed,
-                started.elapsed().as_millis()
-            ),
+            Ok(r) => {
+                #[cfg(target_os = "android")]
+                let pairing_failed = r.pairing_failed;
+                #[cfg(not(target_os = "android"))]
+                let pairing_failed = false;
+                log::info!(
+                    "[btclassic-spp::mobile] SPP connect done addr={} ok={} pairing_failed={:?} elapsed={}ms",
+                    addr,
+                    r.ret,
+                    pairing_failed,
+                    started.elapsed().as_millis()
+                );
+            }
             Err(e) => log::warn!(
                 "[btclassic-spp::mobile] SPP connect error addr={} elapsed={}ms err={}",
                 addr,
