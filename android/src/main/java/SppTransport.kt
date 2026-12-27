@@ -52,25 +52,29 @@ data class SppTransportConfig(
     val secondaryChannelTimeoutMs: Long = 6_000L,
     val writeTimeoutMs: Long = 10_000L,
     val bondTimeoutMs: Long = 30_000L,
+    val postUnpairSettleMs: Long = 500L,
 )
 
 internal fun buildSppCandidates(
     sdpUuid: UUID?,
     fallbackChannels: List<Int>,
     config: SppTransportConfig = SppTransportConfig(),
+    preferSecureFirst: Boolean = false,
 ): List<SppConnectCandidate> {
+    val securityOrder = if (preferSecureFirst) {
+        listOf(RfcommSecurity.SECURE, RfcommSecurity.INSECURE)
+    } else {
+        listOf(RfcommSecurity.INSECURE, RfcommSecurity.SECURE)
+    }
     val candidates = mutableListOf<SppConnectCandidate>()
     if (sdpUuid != null) {
-        candidates += SppConnectCandidate.SdpUuid(
-            uuid = sdpUuid,
-            security = RfcommSecurity.INSECURE,
-            timeoutMs = config.sdpConnectTimeoutMs,
-        )
-        candidates += SppConnectCandidate.SdpUuid(
-            uuid = sdpUuid,
-            security = RfcommSecurity.SECURE,
-            timeoutMs = config.sdpConnectTimeoutMs,
-        )
+        for (security in securityOrder) {
+            candidates += SppConnectCandidate.SdpUuid(
+                uuid = sdpUuid,
+                security = security,
+                timeoutMs = config.sdpConnectTimeoutMs,
+            )
+        }
     }
     for (channel in sanitizeFallbackChannels(fallbackChannels)) {
         val timeout = if (channel == 5) {
@@ -78,16 +82,13 @@ internal fun buildSppCandidates(
         } else {
             config.secondaryChannelTimeoutMs
         }
-        candidates += SppConnectCandidate.FallbackChannel(
-            channel = channel,
-            security = RfcommSecurity.INSECURE,
-            timeoutMs = timeout,
-        )
-        candidates += SppConnectCandidate.FallbackChannel(
-            channel = channel,
-            security = RfcommSecurity.SECURE,
-            timeoutMs = timeout,
-        )
+        for (security in securityOrder) {
+            candidates += SppConnectCandidate.FallbackChannel(
+                channel = channel,
+                security = security,
+                timeoutMs = timeout,
+            )
+        }
     }
     return candidates
 }
@@ -311,6 +312,12 @@ class SppTransport(
             }
         }
 
+        val bondStateBefore = device.bondState
+        logger.i(
+            TAG,
+            "SPP connect start addr=$normalized gen=$generation sdk=${platform.sdkInt} removeBond=$removeBond bondBefore=$bondStateBefore fallback=$fallbackChannels",
+        )
+
         val bondReady = prepareSppBond(
             sdk = platform.sdkInt,
             removeBond = removeBond,
@@ -318,18 +325,107 @@ class SppTransport(
             unpair = { device.removeBond() },
             pair = { device.createBond() },
             timeoutMs = config.bondTimeoutMs,
+            postUnpairSettleMs = config.postUnpairSettleMs,
         )
         if (!bondReady) {
-            logger.w(TAG, "SPP pairing failed or timed out for $normalized (state=${device.bondState})")
+            logger.w(TAG, "SPP pairing failed or timed out for $normalized (before=$bondStateBefore, after=${device.bondState})")
             throw BluetoothException(BluetoothErrorCode.PAIRING_FAILED, PAIRING_FAILED)
         }
 
         currentCoroutineContext().ensureActive()
 
-        val sdpUuid = fetchSppUuid(device)
-        val candidates = buildSppCandidates(sdpUuid, fallbackChannels, config)
+        val bondStateAfter = device.bondState
+        val isUnbonded = bondStateAfter != android.bluetooth.BluetoothDevice.BOND_BONDED
+        val sanitizedFallback = sanitizeFallbackChannels(fallbackChannels)
+        // 未配对态（尤其是刚刚 removeBond 完）直接调 fetchUuidsWithSdp() 会向设备多发一次未加密的 ACL+SDP 连接请求，
+        // 且刚取消配对时缓存为空；有已知 fallback 通道时只读本地缓存，避免多发一次连接请求。
+        val sdpUuid = if (isUnbonded && sanitizedFallback.isNotEmpty()) {
+            readCachedSppUuid(device)
+        } else {
+            fetchSppUuid(device)
+        }
+        // 未配对态必须优先发起 SECURE RFCOMM，才能在单次连接请求里拉起系统配对弹窗；
+        // 先试 INSECURE 会导致首连无弹窗/被拒，随后紧接 SECURE 造成两次连接请求。
+        val candidates = buildSppCandidates(
+            sdpUuid = sdpUuid,
+            fallbackChannels = sanitizedFallback,
+            config = config,
+            preferSecureFirst = isUnbonded,
+        )
+        logger.i(
+            TAG,
+            "SPP candidates ready addr=$normalized gen=$generation bondAfter=$bondStateAfter preferSecure=$isUnbonded sdpUuid=$sdpUuid count=${candidates.size}",
+        )
         val failures = mutableListOf<SppCandidateFailure>()
 
+        val firstPass = tryCandidates(
+            device = device,
+            normalized = normalized,
+            generation = generation,
+            candidates = candidates,
+            failures = failures,
+            onDisconnectError = onDisconnectError,
+        )
+        if (firstPass != null) {
+            return@withContext firstPass
+        }
+
+        // 兜底：部分 Android 14+ 设备在 removeBond 后直接发 SECURE RFCOMM 不会主动弹系统配对框，
+        // 如果首轮结束后仍处于 BOND_NONE，显式发起一次 createBond 后再重连一次。
+        if (
+            removeBond &&
+            platform.sdkInt > android.os.Build.VERSION_CODES.TIRAMISU &&
+            device.bondState == android.bluetooth.BluetoothDevice.BOND_NONE
+        ) {
+            logger.w(
+                TAG,
+                "SPP first pass failed while still BOND_NONE after removeBond on sdk=${platform.sdkInt}; trying explicit fallback createBond for $normalized",
+            )
+            val fallbackBonded = triggerFallbackBond(
+                state = { device.bondState },
+                pair = { device.createBond() },
+                timeoutMs = config.bondTimeoutMs,
+            )
+            if (fallbackBonded) {
+                val retrySdp = fetchSppUuid(device)
+                val retryCandidates = buildSppCandidates(
+                    sdpUuid = retrySdp,
+                    fallbackChannels = sanitizedFallback,
+                    config = config,
+                    preferSecureFirst = false,
+                )
+                val secondPass = tryCandidates(
+                    device = device,
+                    normalized = normalized,
+                    generation = generation,
+                    candidates = retryCandidates,
+                    failures = failures,
+                    onDisconnectError = onDisconnectError,
+                )
+                if (secondPass != null) {
+                    return@withContext secondPass
+                }
+            } else {
+                logger.w(TAG, "SPP explicit fallback createBond failed for $normalized (state=${device.bondState})")
+            }
+        }
+
+        val summary = failures.joinToString("; ") { "${it.candidate}: ${it.reason}" }
+        logger.w(TAG, "SPP all candidates exhausted for $normalized (gen=$generation): $summary")
+        throw BluetoothException(
+            BluetoothErrorCode.CONNECT_FAILED,
+            "No SPP channel/UUID available ($summary)",
+        )
+    }
+
+    private suspend fun tryCandidates(
+        device: RemoteBluetoothDevice,
+        normalized: String,
+        generation: Long,
+        candidates: List<SppConnectCandidate>,
+        failures: MutableList<SppCandidateFailure>,
+        onDisconnectError: (Throwable) -> Unit,
+    ): SppConnection? {
         for (candidate in candidates) {
             currentCoroutineContext().ensureActive()
             val socket = try {
@@ -339,12 +435,18 @@ class SppTransport(
             } catch (error: Throwable) {
                 val reason = error.message ?: error.toString()
                 failures += SppCandidateFailure(candidate, reason)
-                logger.d(TAG, "SPP candidate $candidate socket creation failed: $reason")
+                logger.w(TAG, "SPP candidate $candidate socket creation failed: $reason")
                 continue
             }
 
+            val attemptStartMs = System.currentTimeMillis()
             try {
-                connectSocketWithTimeout(socket, candidate.timeoutMs)
+                connectSocketWithTimeout(
+                    socket = socket,
+                    timeoutMs = candidate.timeoutMs,
+                    isBonding = { device.bondState == android.bluetooth.BluetoothDevice.BOND_BONDING },
+                    maxBondWaitMs = config.bondTimeoutMs,
+                )
                 val connection = SppConnection(
                     generation = generation,
                     device = device,
@@ -356,38 +458,37 @@ class SppTransport(
                     logger = logger,
                     onDisconnectError = onDisconnectError,
                 )
-                logger.i(TAG, "SPP connected to $normalized via $candidate (gen=$generation)")
-                return@withContext connection
+                val elapsedMs = System.currentTimeMillis() - attemptStartMs
+                logger.i(TAG, "SPP connected to $normalized via $candidate in ${elapsedMs}ms (gen=$generation, bond=${device.bondState})")
+                return connection
             } catch (ce: CancellationException) {
                 runCatching { socket.close() }
                 throw ce
             } catch (error: Throwable) {
                 runCatching { socket.close() }
+                val elapsedMs = System.currentTimeMillis() - attemptStartMs
                 val reason = error.message ?: error.toString()
                 failures += SppCandidateFailure(candidate, reason)
-                logger.d(TAG, "SPP candidate $candidate failed: $reason")
+                logger.w(TAG, "SPP candidate $candidate failed in ${elapsedMs}ms (bond=${device.bondState}): $reason")
             }
         }
+        return null
+    }
 
-        val summary = failures.joinToString("; ") { "${it.candidate}: ${it.reason}" }
-        throw BluetoothException(
-            BluetoothErrorCode.CONNECT_FAILED,
-            "No SPP channel/UUID available ($summary)",
-        )
+    private fun readCachedSppUuid(device: RemoteBluetoothDevice): UUID? {
+        return device.cachedUuids().firstOrNull {
+            it.toString().startsWith(BluetoothConstants.SPP_UUID_PREFIX, ignoreCase = true)
+        }
     }
 
     private suspend fun fetchSppUuid(device: RemoteBluetoothDevice): UUID? {
         val fetched = runCatching { device.fetchUuidsWithSdp() }.getOrDefault(false)
         if (!fetched) {
-            return device.cachedUuids().firstOrNull {
-                it.toString().startsWith(BluetoothConstants.SPP_UUID_PREFIX, ignoreCase = true)
-            }
+            return readCachedSppUuid(device)
         }
         repeat(config.sdpPollAttempts) {
             currentCoroutineContext().ensureActive()
-            val uuid = device.cachedUuids().firstOrNull {
-                it.toString().startsWith(BluetoothConstants.SPP_UUID_PREFIX, ignoreCase = true)
-            }
+            val uuid = readCachedSppUuid(device)
             if (uuid != null) return uuid
             delay(config.sdpPollIntervalMs)
         }
@@ -410,12 +511,35 @@ class SppTransport(
         }
     }
 
-    private suspend fun connectSocketWithTimeout(socket: TransportSocket, timeoutMs: Long) {
+    private suspend fun connectSocketWithTimeout(
+        socket: TransportSocket,
+        timeoutMs: Long,
+        isBonding: () -> Boolean = { false },
+        maxBondWaitMs: Long = config.bondTimeoutMs,
+    ) {
         val timedOut = AtomicBoolean(false)
         try {
             coroutineScope {
                 val watchdog = launch(ioDispatcher) {
-                    delay(timeoutMs)
+                    var nonBondingElapsed = 0L
+                    var totalElapsed = 0L
+                    val pollStepMs = 100L
+                    val maxTotalMs = maxOf(timeoutMs, maxBondWaitMs)
+                    while (true) {
+                        val step = minOf(pollStepMs, timeoutMs)
+                        delay(step)
+                        totalElapsed += step
+                        if (totalElapsed >= maxTotalMs) {
+                            break
+                        }
+                        // 用户正在系统配对弹窗确认期间，不掐断 socket，避免打断配对并触发二次连接。
+                        if (!isBonding()) {
+                            nonBondingElapsed += step
+                            if (nonBondingElapsed >= timeoutMs) {
+                                break
+                            }
+                        }
+                    }
                     timedOut.set(true)
                     runCatching { socket.close() }
                 }

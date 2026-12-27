@@ -92,32 +92,76 @@ impl<R: Runtime> BtclassicSpp<R> {
         remove_bond: bool,
         fallback_channels: &[u8],
     ) -> anyhow::Result<ConnectResult> {
+        let started = std::time::Instant::now();
+        log::info!(
+            "[btclassic-spp::mobile] SPP connect start addr={} remove_bond={} fallback={:?}",
+            addr,
+            remove_bond,
+            fallback_channels
+        );
         let arg = ConnectArg {
             addr: addr.to_owned(),
             remove_bond,
             fallback_channels: fallback_channels.to_vec(),
         };
-        self.0.run_mobile_plugin("connect", arg).map_err(Into::into)
+        let res: anyhow::Result<ConnectResult> =
+            self.0.run_mobile_plugin("connect", arg).map_err(Into::into);
+        match &res {
+            Ok(r) => log::info!(
+                "[btclassic-spp::mobile] SPP connect done addr={} ok={} pairing_failed={:?} elapsed={}ms",
+                addr,
+                r.ret,
+                r.pairing_failed,
+                started.elapsed().as_millis()
+            ),
+            Err(e) => log::warn!(
+                "[btclassic-spp::mobile] SPP connect error addr={} elapsed={}ms err={}",
+                addr,
+                started.elapsed().as_millis(),
+                e
+            ),
+        }
+        res
     }
 
     pub fn connect_ble(&self, addr: &str) -> anyhow::Result<ConnectResult> {
+        let started = std::time::Instant::now();
+        log::info!("[btclassic-spp::mobile] BLE connect start addr={}", addr);
         let arg = ConnectArg {
             addr: addr.to_owned(),
             remove_bond: false,
             fallback_channels: Vec::new(),
         };
-        self.0
+        let res: anyhow::Result<ConnectResult> = self
+            .0
             .run_mobile_plugin("connectBle", arg)
-            .map_err(Into::into)
+            .map_err(Into::into);
+        match &res {
+            Ok(r) => log::info!(
+                "[btclassic-spp::mobile] BLE connect done addr={} ok={} elapsed={}ms",
+                addr,
+                r.ret,
+                started.elapsed().as_millis()
+            ),
+            Err(e) => log::warn!(
+                "[btclassic-spp::mobile] BLE connect error addr={} elapsed={}ms err={}",
+                addr,
+                started.elapsed().as_millis(),
+                e
+            ),
+        }
+        res
     }
 
     pub fn disconnect(&self, addr: &str) -> anyhow::Result<()> {
+        log::info!("[btclassic-spp::mobile] SPP disconnect addr={}", addr);
         self.0
             .run_mobile_plugin::<()>("disconnect", AddressArg { addr })
             .map_err(Into::into)
     }
 
     pub fn disconnect_ble(&self, addr: &str) -> anyhow::Result<()> {
+        log::info!("[btclassic-spp::mobile] BLE disconnect addr={}", addr);
         self.0
             .run_mobile_plugin::<()>("disconnectBle", AddressArg { addr })
             .map_err(Into::into)
