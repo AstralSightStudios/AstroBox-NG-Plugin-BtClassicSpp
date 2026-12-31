@@ -178,12 +178,20 @@ class BtClassicSPPPlugin(private val activity: Activity) : Plugin(activity) {
         val args = parseArgsOrReject(invoke, ConnectArg::class.java) ?: return
         runAsyncCommand(invoke, BluetoothErrorCode.CONNECT_FAILED) { ctrl, safe ->
             try {
-                ctrl.connectSpp(
+                val diag = ctrl.connectSpp(
                     address = args.addr,
                     removeBond = args.remove_bond,
                     fallbackChannels = args.fallback_channels.toList(),
                 )
-                safe.resolve(JSObject().put("ret", true))
+                val res = JSObject().put("ret", true)
+                if (diag != null) {
+                    res.put("bond_before", diag.bondBefore)
+                    res.put("bond_after", diag.bondAfter)
+                    res.put("unpair_attempted", diag.unpairAttempted)
+                    res.put("unpair_succeeded", diag.unpairSucceeded)
+                    res.put("candidate", diag.candidate)
+                }
+                safe.resolve(res)
             } catch (err: BluetoothException) {
                 if (err.errorCode == BluetoothErrorCode.PAIRING_FAILED) {
                     safe.resolve(JSObject().put("ret", false).put("pairing_failed", true))

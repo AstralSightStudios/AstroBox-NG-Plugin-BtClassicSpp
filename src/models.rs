@@ -21,6 +21,21 @@ pub struct ConnectResult {
     #[cfg(target_os = "android")]
     #[serde(default)]
     pub pairing_failed: bool,
+    #[cfg(target_os = "android")]
+    #[serde(default)]
+    pub bond_before: Option<i32>,
+    #[cfg(target_os = "android")]
+    #[serde(default)]
+    pub bond_after: Option<i32>,
+    #[cfg(target_os = "android")]
+    #[serde(default)]
+    pub unpair_attempted: Option<bool>,
+    #[cfg(target_os = "android")]
+    #[serde(default)]
+    pub unpair_succeeded: Option<bool>,
+    #[cfg(target_os = "android")]
+    #[serde(default)]
+    pub candidate: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

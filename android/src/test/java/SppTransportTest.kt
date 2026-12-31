@@ -259,7 +259,7 @@ class SppTransportTest {
     }
 
     @Test
-    fun removeBondOnAndroid14PlusUsesSingleSecureRequestAndSkipsUnbondedSdp() = runBlocking {
+    fun removeBondOnAndroid14PlusPrefersInsecureFirstAndSkipsUnbondedSdp() = runBlocking {
         val platform = FakeBluetoothPlatform(sdkInt = 35)
         val device = platform.registerDevice(
             FakeRemoteDevice("11:22:33:44:55:73", currentBondState = android.bluetooth.BluetoothDevice.BOND_BONDED),
@@ -268,8 +268,8 @@ class SppTransportTest {
             device.currentBondState = android.bluetooth.BluetoothDevice.BOND_NONE
             true
         }
-        device.secureChannelSocketFactory = { FakeTransportSocket() }
-        device.insecureChannelSocketFactory = { error("Should try SECURE before INSECURE when unbonded") }
+        device.insecureChannelSocketFactory = { FakeTransportSocket() }
+        device.secureChannelSocketFactory = { error("Should try INSECURE before SECURE after removeBond") }
 
         val transport = SppTransport(platform, fastConfig.copy(postUnpairSettleMs = 0L), Dispatchers.IO)
         val conn = transport.connect(
@@ -281,7 +281,58 @@ class SppTransportTest {
             onDisconnectError = {},
         )
         assertTrue(conn.isOpen)
-        assertEquals(listOf("ch:secure:5"), device.socketAttempts.toList())
+        assertEquals(listOf("ch:insecure:5"), device.socketAttempts.toList())
+        assertEquals(android.bluetooth.BluetoothDevice.BOND_BONDED, conn.connectDiagnostics?.bondBefore)
+        assertEquals(android.bluetooth.BluetoothDevice.BOND_NONE, conn.connectDiagnostics?.bondAfter)
+        assertEquals(true, conn.connectDiagnostics?.unpairAttempted)
+        assertEquals(true, conn.connectDiagnostics?.unpairSucceeded)
+        assertEquals("ch5:insecure", conn.connectDiagnostics?.candidate)
+        conn.close()
+    }
+
+    @Test
+    fun removeBondFallsBackToExplicitCreateBondIfFirstPassExhaustedWhileUnbonded() = runBlocking {
+        val platform = FakeBluetoothPlatform(sdkInt = 31)
+        val device = platform.registerDevice(
+            FakeRemoteDevice("11:22:33:44:55:74", currentBondState = android.bluetooth.BluetoothDevice.BOND_BONDED),
+        )
+        device.sdpFetchResult = false
+        device.onRemoveBond = {
+            device.currentBondState = android.bluetooth.BluetoothDevice.BOND_NONE
+            true
+        }
+        var createBondCalls = 0
+        device.onCreateBond = {
+            createBondCalls++
+            device.currentBondState = android.bluetooth.BluetoothDevice.BOND_BONDED
+            true
+        }
+        device.insecureChannelSocketFactory = {
+            if (device.currentBondState == android.bluetooth.BluetoothDevice.BOND_BONDED) {
+                FakeTransportSocket()
+            } else {
+                FakeTransportSocket(connectAction = { throw IOException("unbonded insecure rejected") })
+            }
+        }
+        device.secureChannelSocketFactory = {
+            FakeTransportSocket(connectAction = { throw IOException("unbonded secure rejected") })
+        }
+
+        val transport = SppTransport(platform, fastConfig.copy(postUnpairSettleMs = 0L), Dispatchers.IO)
+        val conn = transport.connect(
+            generation = 1L,
+            address = device.address,
+            removeBond = true,
+            fallbackChannels = listOf(5),
+            canCancelDiscovery = false,
+            onDisconnectError = {},
+        )
+        assertTrue(conn.isOpen)
+        assertEquals(1, createBondCalls)
+        assertEquals(
+            listOf("ch:insecure:5", "ch:secure:5", "ch:insecure:5"),
+            device.socketAttempts.toList(),
+        )
         conn.close()
     }
 }

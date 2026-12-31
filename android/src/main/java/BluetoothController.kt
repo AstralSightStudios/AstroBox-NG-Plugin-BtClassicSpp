@@ -48,10 +48,21 @@ class BluetoothController(
         return sessions[key]?.state()
     }
 
+    private fun hasActiveOrConnectingSppSession(): Boolean {
+        return sessions.values.any { session ->
+            val st = session.state()
+            st == SessionState.Connecting || st == SessionState.ConnectedSpp
+        }
+    }
+
     suspend fun startScan() {
         ensureNotDestroyed()
         permissionBroker.ensurePermissions(forScan = true)
         ensureNotDestroyed()
+        if (hasActiveOrConnectingSppSession()) {
+            logger.i(TAG, "Skipping classic Bluetooth scan while SPP session is active or connecting")
+            return
+        }
         scanCoordinator.startClassicScan()
     }
 
@@ -86,14 +97,16 @@ class BluetoothController(
         address: String,
         removeBond: Boolean = false,
         fallbackChannels: List<Int> = emptyList(),
-    ) {
+    ): SppConnectDiagnostics? {
         ensureNotDestroyed()
         permissionBroker.ensurePermissions(forScan = false)
         ensureNotDestroyed()
+        // 发起 SPP 连接前主动停掉经典蓝牙扫描，避免 Inquiry 与 RFCOMM 握手/传输抢占信道。
+        scanCoordinator.stopClassicScan()
         val canCancelDiscovery = platform.sdkInt < Build.VERSION_CODES.S ||
             permissionBroker.hasPermissions(forScan = true)
         val session = getOrCreateSession(address)
-        session.connectSpp(
+        return session.connectSpp(
             rawAddress = address,
             removeBond = removeBond,
             fallbackChannels = fallbackChannels,
@@ -239,5 +252,9 @@ class BluetoothController(
                 "Bluetooth plugin has been destroyed",
             )
         }
+    }
+
+    companion object {
+        private const val TAG = "BluetoothController"
     }
 }

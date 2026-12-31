@@ -94,7 +94,7 @@ class DeviceSession(
         removeBond: Boolean,
         fallbackChannels: List<Int>,
         canCancelDiscovery: Boolean,
-    ) {
+    ): SppConnectDiagnostics? {
         val gen = beginGenerationAndCancelInFlight()
         lifecycleMutex.withLock {
             val attemptJob: CompletableJob = Job(currentCoroutineContext()[Job])
@@ -157,6 +157,7 @@ class DeviceSession(
                         logger.w(TAG, "onConnected callback threw for $normalizedAddress", err)
                     }
                 }
+                return connection.connectDiagnostics
             } catch (ce: CancellationException) {
                 val superseded = synchronized(stateLock) {
                     if (activeConnectJob === attemptJob) {

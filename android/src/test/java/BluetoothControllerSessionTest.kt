@@ -425,4 +425,37 @@ class BluetoothControllerSessionTest {
 
         controller.destroy()
     }
+
+    @Test
+    fun connectSppStopsClassicScanAndSuppressesClassicScanWhileActive() = runBlocking {
+        val platform = grantedPlatform()
+        val addr = "AA:BB:CC:DD:EE:55"
+        val device = platform.registerDevice(FakeRemoteDevice(addr))
+        device.sdpFetchResult = false
+        device.insecureChannelSocketFactory = { FakeTransportSocket() }
+
+        val controller = BluetoothController(platform, Dispatchers.IO, fastSppConfig, fastGattConfig)
+
+        // Active classic scan must be stopped when SPP connect begins
+        controller.startScan()
+        assertEquals(ScanState.Scanning, controller.scanCoordinator.classicScanState())
+        assertEquals(1, platform.classicScanStartCalls.get())
+
+        controller.connectSpp(addr, fallbackChannels = listOf(5))
+        assertEquals(ScanState.Idle, controller.scanCoordinator.classicScanState())
+        assertEquals(1, platform.classicScanStopCalls.get())
+
+        // Classic scan requested while SPP is connected must be suppressed
+        controller.startScan()
+        assertEquals(ScanState.Idle, controller.scanCoordinator.classicScanState())
+        assertEquals(1, platform.classicScanStartCalls.get())
+
+        // Once disconnected, classic scan works again
+        controller.disconnect(addr)
+        controller.startScan()
+        assertEquals(ScanState.Scanning, controller.scanCoordinator.classicScanState())
+        assertEquals(2, platform.classicScanStartCalls.get())
+
+        controller.destroy()
+    }
 }

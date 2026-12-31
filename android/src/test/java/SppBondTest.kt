@@ -43,7 +43,7 @@ class SppBondTest {
         assertFalse(prepareSppBond(33, true, { states.next() }, { error("unpair") }, { error("pair") }))
     }
 
-    @Test fun waitsForExplicitRemovalBeforePairing() = runBlocking {
+    @Test fun removeBondLeavesDeviceUnbondedWithoutImmediateRePair() = runBlocking {
         var state = BOND_BONDED
         val calls = mutableListOf<String>()
         assertTrue(
@@ -53,9 +53,11 @@ class SppBondTest {
                 { state },
                 { calls.add("unpair"); state = BOND_NONE; true },
                 { calls.add("pair"); state = BOND_BONDED; true },
+                postUnpairSettleMs = 0L,
             ),
         )
-        assertEquals(listOf("unpair", "pair"), calls)
+        assertEquals(listOf("unpair"), calls)
+        assertEquals(BOND_NONE, state)
     }
 
     @Test fun rejectedAndStuckRequestsStopBeforeRfcomm() = runBlocking {

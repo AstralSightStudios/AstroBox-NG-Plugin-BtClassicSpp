@@ -38,7 +38,10 @@ internal suspend fun prepareSppBond(
     if (current == BOND_BONDED) return true
     var bonding = current == BOND_BONDING
     if (!bonding) {
-        if (sdk !in VERSION_CODES.Q..VERSION_CODES.TIRAMISU) return true
+        // 当 removeBond=true 刚清掉旧配对时，不要立刻调 createBond() 把设备重新绑回系统蓝牙，
+        // 应先让 SppTransport 尝试 INSECURE RFCOMM（对齐 2.2.7 稳定行为），仅在首轮连接失败且
+        // 仍停留在 BOND_NONE 时再走 triggerFallbackBond 兜底配对。
+        if (removeBond || sdk !in VERSION_CODES.Q..VERSION_CODES.TIRAMISU) return true
         // createBond 返回前其它进程也可能已经发起配对。
         if (!pair() && state() == BOND_NONE) return false
     }

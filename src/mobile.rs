@@ -109,14 +109,23 @@ impl<R: Runtime> BtclassicSpp<R> {
         match &res {
             Ok(r) => {
                 #[cfg(target_os = "android")]
-                let pairing_failed = r.pairing_failed;
-                #[cfg(not(target_os = "android"))]
-                let pairing_failed = false;
                 log::info!(
-                    "[btclassic-spp::mobile] SPP connect done addr={} ok={} pairing_failed={:?} elapsed={}ms",
+                    "[btclassic-spp::mobile] SPP connect done addr={} ok={} pairing_failed={} bond_before={:?} bond_after={:?} unpair_attempted={:?} unpair_succeeded={:?} candidate={:?} elapsed={}ms",
                     addr,
                     r.ret,
-                    pairing_failed,
+                    r.pairing_failed,
+                    r.bond_before,
+                    r.bond_after,
+                    r.unpair_attempted,
+                    r.unpair_succeeded,
+                    r.candidate,
+                    started.elapsed().as_millis()
+                );
+                #[cfg(not(target_os = "android"))]
+                log::info!(
+                    "[btclassic-spp::mobile] SPP connect done addr={} ok={} pairing_failed=false elapsed={}ms",
+                    addr,
+                    r.ret,
                     started.elapsed().as_millis()
                 );
             }

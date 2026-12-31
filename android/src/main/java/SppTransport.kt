@@ -44,6 +44,14 @@ data class SppCandidateFailure(
     val reason: String,
 )
 
+data class SppConnectDiagnostics(
+    val bondBefore: Int,
+    val bondAfter: Int,
+    val unpairAttempted: Boolean,
+    val unpairSucceeded: Boolean,
+    val candidate: String,
+)
+
 data class SppTransportConfig(
     val sdpPollAttempts: Int = 20,
     val sdpPollIntervalMs: Long = 100L,
@@ -103,6 +111,7 @@ class SppConnection(
     private val ioDispatcher: CoroutineDispatcher,
     private val logger: BluetoothLogger,
     private val onDisconnectError: (Throwable) -> Unit,
+    val connectDiagnostics: SppConnectDiagnostics? = null,
 ) {
     private val closed = AtomicBoolean(false)
     private val errorReported = AtomicBoolean(false)
@@ -318,11 +327,18 @@ class SppTransport(
             "SPP connect start addr=$normalized gen=$generation sdk=${platform.sdkInt} removeBond=$removeBond bondBefore=$bondStateBefore fallback=$fallbackChannels",
         )
 
+        var unpairAttempted = false
+        var unpairSucceeded = false
         val bondReady = prepareSppBond(
             sdk = platform.sdkInt,
             removeBond = removeBond,
             state = { device.bondState },
-            unpair = { device.removeBond() },
+            unpair = {
+                unpairAttempted = true
+                val ok = device.removeBond()
+                unpairSucceeded = ok
+                ok
+            },
             pair = { device.createBond() },
             timeoutMs = config.bondTimeoutMs,
             postUnpairSettleMs = config.postUnpairSettleMs,
@@ -344,17 +360,18 @@ class SppTransport(
         } else {
             fetchSppUuid(device)
         }
-        // 未配对态必须优先发起 SECURE RFCOMM，才能在单次连接请求里拉起系统配对弹窗；
-        // 先试 INSECURE 会导致首连无弹窗/被拒，随后紧接 SECURE 造成两次连接请求。
+        // 始终优先 INSECURE RFCOMM（对齐 2.2.7 稳定策略）：removeBond() 刚清掉系统配对后如果
+        // 立刻优先 SECURE，会把设备重新绑回系统蓝牙（BOND_BONDED），导致 HyperOS / 小米运动健康
+        // 或系统蓝牙栈再次抢链引发 1–3 秒断连；仅在 INSECURE 失败时再回退到 SECURE。
         val candidates = buildSppCandidates(
             sdpUuid = sdpUuid,
             fallbackChannels = sanitizedFallback,
             config = config,
-            preferSecureFirst = isUnbonded,
+            preferSecureFirst = false,
         )
         logger.i(
             TAG,
-            "SPP candidates ready addr=$normalized gen=$generation bondAfter=$bondStateAfter preferSecure=$isUnbonded sdpUuid=$sdpUuid count=${candidates.size}",
+            "SPP candidates ready addr=$normalized gen=$generation bondAfter=$bondStateAfter unpairAttempted=$unpairAttempted unpairSucceeded=$unpairSucceeded preferSecure=false sdpUuid=$sdpUuid count=${candidates.size}",
         )
         val failures = mutableListOf<SppCandidateFailure>()
 
@@ -362,6 +379,9 @@ class SppTransport(
             device = device,
             normalized = normalized,
             generation = generation,
+            bondStateBefore = bondStateBefore,
+            unpairAttempted = unpairAttempted,
+            unpairSucceeded = unpairSucceeded,
             candidates = candidates,
             failures = failures,
             onDisconnectError = onDisconnectError,
@@ -370,11 +390,11 @@ class SppTransport(
             return@withContext firstPass
         }
 
-        // 兜底：部分 Android 14+ 设备在 removeBond 后直接发 SECURE RFCOMM 不会主动弹系统配对框，
-        // 如果首轮结束后仍处于 BOND_NONE，显式发起一次 createBond 后再重连一次。
+        // 兜底：部分 Android 10+ 设备在 removeBond 后若 INSECURE/SECURE 首轮均失败且仍停留在
+        // BOND_NONE，说明设备或 ROM 需要先显式建立系统配对，再尝试连接一次。
         if (
             removeBond &&
-            platform.sdkInt > android.os.Build.VERSION_CODES.TIRAMISU &&
+            platform.sdkInt >= android.os.Build.VERSION_CODES.Q &&
             device.bondState == android.bluetooth.BluetoothDevice.BOND_NONE
         ) {
             logger.w(
@@ -398,6 +418,9 @@ class SppTransport(
                     device = device,
                     normalized = normalized,
                     generation = generation,
+                    bondStateBefore = bondStateBefore,
+                    unpairAttempted = unpairAttempted,
+                    unpairSucceeded = unpairSucceeded,
                     candidates = retryCandidates,
                     failures = failures,
                     onDisconnectError = onDisconnectError,
@@ -422,6 +445,9 @@ class SppTransport(
         device: RemoteBluetoothDevice,
         normalized: String,
         generation: Long,
+        bondStateBefore: Int,
+        unpairAttempted: Boolean,
+        unpairSucceeded: Boolean,
         candidates: List<SppConnectCandidate>,
         failures: MutableList<SppCandidateFailure>,
         onDisconnectError: (Throwable) -> Unit,
@@ -447,6 +473,11 @@ class SppTransport(
                     isBonding = { device.bondState == android.bluetooth.BluetoothDevice.BOND_BONDING },
                     maxBondWaitMs = config.bondTimeoutMs,
                 )
+                val bondNow = device.bondState
+                val candidateLabel = when (candidate) {
+                    is SppConnectCandidate.SdpUuid -> "sdp:${candidate.security.name.lowercase()}"
+                    is SppConnectCandidate.FallbackChannel -> "ch${candidate.channel}:${candidate.security.name.lowercase()}"
+                }
                 val connection = SppConnection(
                     generation = generation,
                     device = device,
@@ -457,9 +488,16 @@ class SppTransport(
                     ioDispatcher = ioDispatcher,
                     logger = logger,
                     onDisconnectError = onDisconnectError,
+                    connectDiagnostics = SppConnectDiagnostics(
+                        bondBefore = bondStateBefore,
+                        bondAfter = bondNow,
+                        unpairAttempted = unpairAttempted,
+                        unpairSucceeded = unpairSucceeded,
+                        candidate = candidateLabel,
+                    ),
                 )
                 val elapsedMs = System.currentTimeMillis() - attemptStartMs
-                logger.i(TAG, "SPP connected to $normalized via $candidate in ${elapsedMs}ms (gen=$generation, bond=${device.bondState})")
+                logger.i(TAG, "SPP connected to $normalized via $candidate in ${elapsedMs}ms (gen=$generation, bond=$bondNow)")
                 return connection
             } catch (ce: CancellationException) {
                 runCatching { socket.close() }
